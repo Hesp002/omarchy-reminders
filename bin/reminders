@@ -1,0 +1,213 @@
+#!/usr/bin/python3
+"""Dated desktop reminders: one JSON file plus one systemd user timer per reminder.
+
+  reminders list                         readable list
+  reminders add TITLE --when WHEN [--body TEXT] [--link URL]
+  reminders remove ID
+  reminders state | parse WHEN           JSON, used by the bar panel
+  reminders fire ID                      run by systemd when a reminder is due
+
+WHEN is anything `date` reads ("2027-01-05 14:00", "tuesday 2pm", "2 hours"); no time means 10:00.
+"""
+import argparse, datetime as dt, fcntl, html, json, os, re, secrets, subprocess, sys, time
+from pathlib import Path
+
+HOME = Path.home()
+DATA = Path(os.environ.get("XDG_DATA_HOME") or HOME / ".local/share") / "dated-reminders"
+UNITS = Path(os.environ.get("XDG_CONFIG_HOME") or HOME / ".config") / "systemd/user"
+STORE = DATA / "reminders.json"
+FMT = "%Y-%m-%d %H:%M:%S"
+
+
+class Failure(Exception):
+    pass
+
+
+def load():
+    try:
+        return json.loads(STORE.read_text())
+    except FileNotFoundError:
+        return []
+    except (ValueError, OSError):
+        raise Failure("store")  # never overwrite a file we could not read
+
+
+def save(items):
+    tmp = STORE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(items, indent=2, ensure_ascii=False) + "\n")
+    tmp.replace(STORE)
+
+
+class locked:
+    def __enter__(self):
+        DATA.mkdir(parents=True, exist_ok=True)
+        self.f = open(DATA / "lock", "w")
+        fcntl.flock(self.f, fcntl.LOCK_EX)
+
+    def __exit__(self, *_):
+        self.f.close()
+
+
+def parse_when(text, now=None):
+    now = now or dt.datetime.now()
+    text = " ".join(text.lower().split())
+    text = re.sub(r"^(in|on|at) ", "", text).replace(" at ", " ")
+    if not text or len(text) > 80:
+        raise Failure("when")
+    out = subprocess.run(["date", "--date=" + text, "+" + FMT], capture_output=True, text=True,
+                         env={**os.environ, "LC_ALL": "C"})
+    if out.returncode:
+        raise Failure("when")
+    at = dt.datetime.strptime(out.stdout.strip(), FMT)
+    has_time = re.search(r"\d:\d\d|\d ?[ap]\.?m\b|\b(noon|midnight|now)\b|\b(hours?|min(ute)?s?|sec(ond)?s?)\b", text)
+    if not has_time:
+        at = at.replace(hour=10, minute=0, second=0)
+    if at <= now:
+        if re.search(r"\b(mon|tue|wed|thu|fri|sat|sun)", text) and not re.search(r"\d{4}|\bago\b|\blast\b", text):
+            at += dt.timedelta(days=7)
+        elif re.search(r"\b(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)|^\d+/\d+( |$)", text) and not re.search(r"\b\d{4}\b", text):
+            try:
+                at = at.replace(year=at.year + 1)
+            except ValueError:
+                raise Failure("when")
+    if at <= now:
+        raise Failure("past")
+    return at
+
+
+def systemctl(*args):
+    return subprocess.run(["systemctl", "--user", *args], capture_output=True, text=True)
+
+
+def timer(rid):
+    return f"dated-reminder-{rid}.timer"
+
+
+def arm(item):
+    UNITS.mkdir(parents=True, exist_ok=True)
+    me = str(Path(__file__).resolve()).replace("%", "%%").replace('"', '\\"')
+    # KillMode=process: a browser opened from the notification must outlive the service
+    (UNITS / "dated-reminder@.service").write_text(
+        "[Unit]\nDescription=Dated reminder %i\n\n[Service]\nType=oneshot\nKillMode=process\n"
+        f'ExecStart="{me}" fire %i\n')
+    # Persistent: if the computer is off at that time, it shows at the next login
+    (UNITS / timer(item["id"])).write_text(
+        f"[Unit]\nDescription=Dated reminder {item['id']}\n\n[Timer]\nOnCalendar={item['at']}\nAccuracySec=1s\n"
+        f"Persistent=true\nUnit=dated-reminder@{item['id']}.service\n\n[Install]\nWantedBy=timers.target\n")
+    systemctl("daemon-reload")
+    if systemctl("enable", "--now", timer(item["id"])).returncode:
+        disarm(item["id"])
+        raise Failure("schedule")
+
+
+def disarm(rid):
+    systemctl("disable", "--now", timer(rid))
+    (UNITS / timer(rid)).unlink(missing_ok=True)
+    (Path(os.environ.get("XDG_DATA_HOME") or HOME / ".local/share") / "systemd/timers" / f"stamp-{timer(rid)}").unlink(missing_ok=True)
+    systemctl("daemon-reload")
+
+
+def add(title, when, body="", link=""):
+    title, body, link = " ".join(title.split())[:200], body.strip()[:500], link.strip()
+    if not title:
+        raise Failure("title")
+    if link and not re.fullmatch(r"https?://[^\s\x00-\x1f]{1,2000}", link):
+        raise Failure("link")
+    item = {"id": secrets.token_hex(4), "title": title, "body": body, "link": link,
+            "at": parse_when(when).strftime(FMT), "fired": False}
+    with locked():
+        items = load()
+        arm(item)
+        save(items + [item])
+    return item
+
+
+def remove(rid):
+    with locked():
+        items = load()
+        if not any(i["id"] == rid for i in items):
+            raise Failure("missing")
+        disarm(rid)
+        save([i for i in items if i["id"] != rid])
+
+
+def fire(rid):
+    with locked():
+        items = load()
+        item = next((i for i in items if i["id"] == rid), None)
+        if not item:
+            raise Failure("missing")
+    for _ in range(60):  # right after login the desktop may not be ready yet
+        if subprocess.run(["busctl", "--user", "status", "org.freedesktop.Notifications"], capture_output=True).returncode == 0:
+            break
+        time.sleep(5)
+    with locked():
+        items = load()
+        for i in items:
+            if i["id"] == rid:
+                i["fired"] = True
+        save(items)
+        disarm(rid)
+    # The notification service reads the body as markup, so escape it
+    body = html.escape("\n".join(x for x in (item["body"], item["link"]) if x), quote=False)
+    cmd = ["notify-send", "-u", "critical", "-a", "Reminders"]
+    if item["link"]:
+        cmd += ["-A", "default=Open link", "-A", "open=Open link"]
+    out = subprocess.run(cmd + ["--", item["title"], body], capture_output=True, text=True)
+    if item["link"] and out.stdout.strip() in ("default", "open"):
+        subprocess.run(["xdg-open", item["link"]])
+
+
+def state():
+    if not STORE.exists():  # the panel watches this file
+        with locked():
+            if not STORE.exists():
+                save([])
+    items = sorted(load(), key=lambda i: (not i["fired"], i["at"]))
+    pending = [i for i in items if not i["fired"]]
+    active = systemctl("is-active", *[timer(i["id"]) for i in pending]).stdout.split() if pending else []
+    armed = {i["id"] for i, s in zip(pending, active) if s == "active"}
+    return {"items": [{**i, "epoch": dt.datetime.strptime(i["at"], FMT).timestamp(),
+                       "armed": i["fired"] or i["id"] in armed} for i in items]}
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    s = p.add_subparsers(dest="cmd", required=True)
+    s.add_parser("list"); s.add_parser("state")
+    s.add_parser("parse").add_argument("when")
+    a = s.add_parser("add"); a.add_argument("title"); a.add_argument("--when", required=True)
+    a.add_argument("--body", default=""); a.add_argument("--link", default=""); a.add_argument("--json", action="store_true")
+    r = s.add_parser("remove"); r.add_argument("id"); r.add_argument("--json", action="store_true")
+    s.add_parser("fire").add_argument("id")
+    o = p.parse_args()
+    as_json = o.cmd in ("state", "parse") or getattr(o, "json", False)
+    try:
+        if o.cmd == "parse":
+            print(json.dumps({"epoch": parse_when(o.when).timestamp()}))
+            return 0
+        if o.cmd == "fire":
+            fire(o.id)
+            return 0
+        if o.cmd == "add":
+            item = add(o.title, o.when, o.body, o.link)
+            if not as_json:
+                print(f"{item['id']}  {item['at'][:16]}  {item['title']}")
+        elif o.cmd == "remove":
+            remove(o.id)
+            if not as_json:
+                print("removed")
+        if as_json:
+            print(json.dumps(state()))
+        elif o.cmd == "list":
+            for i in state()["items"]:
+                note = "  (due)" if i["fired"] else "" if i["armed"] else "  (NOT SCHEDULED)"
+                print(f"{i['id']}  {i['at'][:16]}  {i['title']}{note}" + (f"\n          {i['link']}" if i["link"] else ""))
+        return 0
+    except Failure as e:
+        print(json.dumps({"error": str(e)}) if as_json else f"error: {e}", file=sys.stdout if as_json else sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

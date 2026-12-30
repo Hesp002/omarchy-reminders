@@ -1,0 +1,20 @@
+{
+  "schemaVersion": 1,
+  "id": "tech.hespe.reminders",
+  "name": "Dated Reminders",
+  "version": "0.1.0",
+  "author": "Kyle Hespe",
+  "license": "MIT",
+  "description": "Add, review and remove reminders for a date and time. They survive reboots.",
+  "kinds": ["bar-widget"],
+  "entryPoints": { "barWidget": "Panel.qml" },
+  "barWidget": {
+    "displayName": "Dated Reminders",
+    "description": "Reminders for a date and time, with an optional link.",
+    "category": "Tools",
+    "allowMultiple": false,
+    "defaultSection": "right",
+    "defaults": {},
+    "schema": []
+  }
+}
